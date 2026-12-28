@@ -52,7 +52,6 @@ def clean_number(val):
     if val is None or pd.isna(val):
         return 0.0
     s = str(val).replace(',', '').strip()
-    # Remove Cr / Dr / C / D / ₹ / Rs suffixes or prefixes
     s = re.sub(r'(?i)\b(cr|dr|inr|rs\.?)\b', '', s)
     s = re.sub(r'(?i)\s+[cd]$', '', s)
     s = s.replace('₹', '').strip()
@@ -70,7 +69,6 @@ def is_header_row(row):
             'particulars', 'narration', 'transaction details', 'amount'
         ]
     )
-    # Exclude non-transaction tables like PPF Account Details or Schedule of Charges
     is_junk = any(k in joined for k in ['maturity date', 'annual fee', 'nominee', 'relationship type'])
     return has_date and has_txn_col and not is_junk
 
@@ -81,7 +79,6 @@ def expand_multiline_row(row):
     date_lines = [line.strip() for line in str(row[0]).split('\n') if line.strip()]
     if len(date_lines) <= 1:
         return [row]
-    # Check if every line in column 0 looks like a date
     date_pattern = re.compile(r'^\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4}$')
     if all(date_pattern.match(d) for d in date_lines):
         expanded = []
@@ -92,12 +89,13 @@ def expand_multiline_row(row):
         return expanded
     return [row]
 
-def parse_pdf(file):
-    """Universal PDF parser for Indian Bank & Credit Card statements."""
+def parse_pdf(file, password=""):
+    """Universal PDF parser for Indian Bank & Credit Card statements (supports passwords)."""
     extracted_frames = []
     last_valid_headers = None
 
-    with pdfplumber.open(file) as pdf:
+    file.seek(0)
+    with pdfplumber.open(file, password=password) as pdf:
         for page in pdf.pages:
             tables = page.extract_tables()
             for table in tables:
@@ -115,19 +113,16 @@ def parse_pdf(file):
                     last_valid_headers = headers
                     data_rows = table[header_idx + 1:]
                 elif last_valid_headers is not None and len(table[0]) == len(last_valid_headers):
-                    # Continuation of the previous page's table
                     headers = last_valid_headers
                     data_rows = table
                 else:
                     continue
 
-                # Expand any merged multi-line rows (e.g., SBI Credit Card)
                 clean_rows = []
                 for r in data_rows:
                     if not any(r):
                         continue
                     for sub_row in expand_multiline_row(r):
-                        # Match row length to header length
                         if len(sub_row) < len(headers):
                             sub_row = sub_row + [""] * (len(headers) - len(sub_row))
                         clean_rows.append(sub_row[:len(headers)])
@@ -137,8 +132,7 @@ def parse_pdf(file):
                     extracted_frames.append(standardize_dataframe(df_part))
 
     if extracted_frames:
-        combined = pd.concat(extracted_frames, ignore_index=True)
-        return combined
+        return pd.concat(extracted_frames, ignore_index=True)
     return pd.DataFrame()
 
 def find_excel_header(df):
@@ -159,7 +153,6 @@ def standardize_dataframe(df):
     df = df.copy()
     df.columns = [clean_header(c) for c in df.columns]
 
-    # Map columns flexibly using partial keyword matching
     col_map = {}
     for col in df.columns:
         if 'date' in col and 'Date' not in col_map.values():
@@ -179,7 +172,6 @@ def standardize_dataframe(df):
 
     df = df.rename(columns=col_map)
 
-    # Handle Credit Card statements with a single 'Amount' column (e.g., '300.00 C' or '1,400.00 D')
     if 'Amount' in df.columns and 'Debit' not in df.columns and 'Credit' not in df.columns:
         def split_credit(val):
             s = str(val).strip().upper()
@@ -199,11 +191,9 @@ def standardize_dataframe(df):
 
     df = df[required_cols].copy()
 
-    # Clean Description text
     df['Description'] = df['Description'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
     df['Ref/Cheque No'] = df['Ref/Cheque No'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
 
-    # Extract UPI / NEFT / RTGS reference numbers from Description if Ref column is empty
     def extract_ref(row):
         if row['Ref/Cheque No'] and row['Ref/Cheque No'].lower() not in ['nan', 'none', '']:
             return row['Ref/Cheque No']
@@ -212,18 +202,14 @@ def standardize_dataframe(df):
 
     df['Ref/Cheque No'] = df.apply(extract_ref, axis=1)
 
-    # Clean numbers
     for col in ['Debit', 'Credit', 'Balance']:
         if df[col].dtype == object:
             df[col] = df[col].apply(clean_number)
         else:
             df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0.0)
 
-    # Parse Dates (handles DD/MM/YYYY, DD-MM-YYYY, and DD Mon YY like '26 Nov 26')
     df['Date'] = pd.to_datetime(df['Date'].astype(str).str.strip(), dayfirst=True, errors='coerce')
     df = df.dropna(subset=['Date'])
-
-    # Remove Opening/Closing Balance summary rows so they don't clutter transactions
     df = df[~df['Description'].str.lower().isin(['opening balance', 'closing balance'])]
 
     return df
@@ -245,11 +231,20 @@ st.markdown("---")
 
 uploaded_file = st.file_uploader("Upload Bank or Credit Card Statement (PDF, CSV, Excel)", type=["pdf", "csv", "xlsx", "xls"])
 
+# Show password input box only when a PDF is uploaded
+pdf_password = ""
+if uploaded_file and uploaded_file.name.lower().endswith(".pdf"):
+    pdf_password = st.text_input(
+        "🔒 PDF Password (leave blank if the PDF is not password-protected)",
+        type="password",
+        placeholder="Enter password and press Enter..."
+    )
+
 if uploaded_file:
     try:
         file_extension = uploaded_file.name.split('.')[-1].lower()
         if file_extension == 'pdf':
-            df = parse_pdf(uploaded_file)
+            df = parse_pdf(uploaded_file, password=pdf_password)
         elif file_extension == 'csv':
             raw_df = pd.read_csv(uploaded_file)
             df = standardize_dataframe(find_excel_header(raw_df))
@@ -258,7 +253,7 @@ if uploaded_file:
             df = standardize_dataframe(find_excel_header(raw_df))
 
         if df.empty:
-            st.error("Could not extract transactions. If the PDF is password-protected or scanned as an image, please unlock it or upload the Excel/CSV version.")
+            st.error("Could not extract transactions. If the PDF is scanned as an image, please upload the Excel/CSV version.")
             st.stop()
 
         # Increment analysis meter once per newly uploaded file
@@ -342,7 +337,14 @@ if uploaded_file:
         st.info("🖨️ **To Save as PDF or Print:** Press `Ctrl + P` (or `Cmd + P` on Mac) on your keyboard to print this entire dashboard view, and select 'Save as PDF' as your printer.")
 
     except Exception as e:
-        st.error(f"An error occurred while processing the file: {str(e)}")
+        err_msg = str(e).lower()
+        if "password" in err_msg or "encrypt" in err_msg or "pdfpasswordincorrect" in type(e).__name__.lower():
+            if not pdf_password:
+                st.warning("🔒 This PDF is password-protected. Please enter the password in the box above and press **Enter**.")
+            else:
+                st.error("❌ Incorrect PDF password. Please check and try again.")
+        else:
+            st.error(f"An error occurred while processing the file: {str(e)}")
 
 # --- Custom Footer ---
 st.markdown("---")
