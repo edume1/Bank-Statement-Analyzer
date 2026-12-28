@@ -3,38 +3,43 @@ import pandas as pd
 import pdfplumber
 import plotly.express as px
 import io
+import json
 import os
 
 st.set_page_config(page_title="Bank Statement Analyzer", layout="wide")
 
-# --- Visitor Counter Engine ---
-def track_visitors():
-    file_path = "visitor_count.txt"
-    
-    # Create the file with '0' if it is the very first time the app is run
-    if not os.path.exists(file_path):
-        with open(file_path, "w") as f:
-            f.write("0")
-            
-    # Read the current number of visitors
-    with open(file_path, "r") as f:
-        try:
-            count = int(f.read().strip())
-        except ValueError:
-            count = 0
-            
-    # If this specific user hasn't been counted yet during this visit, add 1
-    if 'has_been_counted' not in st.session_state:
-        count += 1
-        with open(file_path, "w") as f:
-            f.write(str(count))
-        # Mark this user as counted so clicking buttons doesn't inflate the number
-        st.session_state['has_been_counted'] = True
-        
-    return count
+# --- Visitor & Analysis Counter Setup ---
+STATS_FILE = "usage_stats.json"
+START_COUNT = 5001
 
-# Get the current visitor count
-total_visitors = track_visitors()
+def load_stats():
+    if os.path.exists(STATS_FILE):
+        try:
+            with open(STATS_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"visitors": START_COUNT, "analyses": START_COUNT}
+
+def save_stats(stats):
+    try:
+        with open(STATS_FILE, "w") as f:
+            json.dump(stats, f)
+    except Exception:
+        pass
+
+# Load current counts
+stats = load_stats()
+
+# Count a new visitor once per browser session
+if "visited" not in st.session_state:
+    stats["visitors"] += 1
+    save_stats(stats)
+    st.session_state["visited"] = True
+
+# Track which file was already counted in this session
+if "last_counted_file" not in st.session_state:
+    st.session_state["last_counted_file"] = None
 
 # --- Helper Functions ---
 def parse_pdf(file):
@@ -85,10 +90,12 @@ def convert_df_to_excel(df):
 # --- Main App UI ---
 st.title("🏦 Bank Statement Analyzer")
 
-# Display the Usage Meter at the top of the sidebar
-st.sidebar.markdown("### 📈 Analysis Meter")
-st.sidebar.info(f"**Total App Users:** {total_visitors}")
-st.sidebar.markdown("---")
+# Display Usage & Analysis Meter at the top
+meter_col1, meter_col2, meter_col3 = st.columns([1, 1, 2])
+meter_col1.metric("👥 Total Visitors / Users", f"{stats['visitors']:,}")
+meter_col2.metric("📈 Statements Analyzed", f"{stats['analyses']:,}")
+
+st.markdown("---")
 
 uploaded_file = st.file_uploader("Upload Bank Statement (PDF, CSV, Excel)", type=["pdf", "csv", "xlsx", "xls"])
 
@@ -107,6 +114,14 @@ if uploaded_file:
             st.stop()
             
         df = standardize_dataframe(raw_df)
+        
+        # Increment analysis meter once per newly uploaded file
+        file_id = f"{uploaded_file.name}_{uploaded_file.size}"
+        if st.session_state["last_counted_file"] != file_id:
+            stats["analyses"] += 1
+            save_stats(stats)
+            st.session_state["last_counted_file"] = file_id
+            st.rerun()
         
         # --- Sidebar Filters & Sorting ---
         st.sidebar.header("🔍 Filter Transactions")
@@ -187,9 +202,8 @@ if uploaded_file:
 st.markdown("---")
 st.markdown(
     """
-    <div style='text-align: center; color: #888888; font-size: 14px; padding: 20px;'>
-        <strong>Created and Copyright © by Dr. Rahul Patil</strong><br>
-        Asst. Prof. Dept. of Zoology, PDEA's Annasaheb Waghire College, Otur, Junnar, Pune.
+    <div style='text-align: center; color: #888888; font-size: 14px;'>
+        Created and Copyright © by Dr. Rahul Patil, Asst. Prof. Dept. of Zoology, PDEA's Annasaheb Waghire College, Otur, Junnar, Pune.
     </div>
     """, 
     unsafe_allow_html=True
