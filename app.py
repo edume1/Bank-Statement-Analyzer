@@ -98,11 +98,11 @@ IGNORE_LINE_KEYWORDS = [
     'total transaction count', 'total debit', 'total credit', 'system generated',
     'unless a constituent', 'base branch address', 'date of birth', 'account open date',
     'statement date', 'payment due date', 'maturity date', 'credit limit', 'available credit',
-    'total amount due', 'minimum amount due', 'previous balance', 'finance charge'
+    'total amount due', 'minimum amount due', 'previous balance', 'finance charge',
+    'statement period', 'account summary'
 ]
 
 def parse_single_date(val):
-    """Reliably parses all Indian bank & credit card date formats."""
     if pd.isna(val):
         return pd.NaT
     s = str(val).strip()
@@ -139,18 +139,21 @@ def extract_ref_from_text(text):
         return m2.group(1)
     return ""
 
-# --- Smart PDF Parser (2-Pass Balance Verifier) ---
+# --- Smart Text PDF Parser (Fixed for Wide Lines & Wrapped Dates) ---
 def parse_pdf_smart(file, password=""):
     file.seek(0)
     raw_lines = []
+    skipped_lines = []
 
     with pdfplumber.open(file, password=password) as pdf:
         for page in pdf.pages:
-            text = page.extract_text(layout=True) or page.extract_text()
+            text = page.extract_text(x_tolerance=2, y_tolerance=3)
+            if not text:
+                text = page.extract_text()
             if text:
                 raw_lines.extend(text.split('\n'))
 
-    # Pass 1: Scan entire PDF for any Opening Balance (even if on the last page)
+    # Pass 1: Find Opening Balance anywhere in the PDF
     global_opening_balance = None
     for line in raw_lines:
         if 'opening balance' in line.lower():
@@ -164,48 +167,63 @@ def parse_pdf_smart(file, password=""):
     current_block = None
 
     for line in raw_lines:
-        stripped = line.strip()
+        # Collapse extra spaces so line length is always accurate
+        stripped = re.sub(r'\s+', ' ', line).strip()
         if not stripped:
             continue
         lower_line = stripped.lower()
 
         if any(k in lower_line for k in IGNORE_LINE_KEYWORDS):
-            current_block = None
             continue
 
-        # Track section-level opening balance (e.g., BoB Savings vs PPF)
+        # Capture section-level Opening Balance (e.g., BoB Savings vs PPF)
         if 'opening balance' in lower_line:
             amts = AMOUNT_RE.findall(stripped)
             if amts:
+                if current_block:
+                    blocks.append(current_block)
+                    current_block = None
                 blocks.append({
                     "is_opening": True,
                     "opening_bal": float(amts[-1][0].replace(',', ''))
                 })
-            current_block = None
             continue
 
         if 'closing balance' in lower_line:
-            current_block = None
+            if current_block:
+                blocks.append(current_block)
+                current_block = None
             continue
 
-        # Look for a date near the start of the line (within first 15 chars)
-        date_match = DATE_REGEX.search(stripped[:20])
-        if date_match and date_match.start() <= 6:
+        date_match = DATE_REGEX.search(stripped[:22])
+        is_new_date = date_match is not None and date_match.start() <= 6
+
+        # Protect against wrapped dates inside narrations (e.g. "to 31-10-2026")
+        if is_new_date and current_block is not None:
+            prev_has_amount = bool(AMOUNT_RE.search(current_block["rest_text"]))
+            rest_after_date = stripped[date_match.end():].strip()
+            if not prev_has_amount and not rest_after_date:
+                # Just a lone wrapped date — append to current block instead of splitting
+                current_block["rest_text"] += " " + stripped
+                continue
+
+        if is_new_date:
             if current_block:
                 blocks.append(current_block)
             current_block = {
                 "is_opening": False,
                 "date_str": date_match.group(1).strip(),
-                "rest_text": stripped[date_match.end():].strip()
+                "rest_text": stripped[date_match.end():].strip(),
+                "raw_line": stripped
             }
         elif current_block is not None:
-            if len(stripped) < 120 and not re.match(r'^(date|particulars|narration|sr\.?no)', lower_line):
+            if not re.match(r'^(date|particulars|narration|sr\.?no|txn date)', lower_line):
                 current_block["rest_text"] += " " + stripped
 
     if current_block:
         blocks.append(current_block)
 
-    # Extract amounts and descriptions for each block
+    # Extract amounts and descriptions
     parsed_rows = []
     for b in blocks:
         if b.get("is_opening"):
@@ -214,6 +232,7 @@ def parse_pdf_smart(file, password=""):
 
         amounts_found = AMOUNT_RE.findall(b["rest_text"])
         if not amounts_found:
+            skipped_lines.append(b.get("raw_line", b["date_str"] + " " + b["rest_text"]))
             continue
 
         desc = AMOUNT_RE.sub(' ', b["rest_text"])
@@ -228,7 +247,7 @@ def parse_pdf_smart(file, password=""):
             "amounts": [(float(a[0].replace(',', '')), a[1].upper()) for a in amounts_found]
         })
 
-    # Pass 3: Resolve Debit, Credit, and Balance accurately
+    # Pass 3: Resolve Debit, Credit, and Balance
     final_records = []
     prev_bal = global_opening_balance
 
@@ -240,7 +259,6 @@ def parse_pdf_smart(file, password=""):
         amts = row["amounts"]
         debit, credit, bal = 0.0, 0.0, 0.0
 
-        # Case 1: Single amount (Credit Card statements with C / D)
         if len(amts) == 1:
             val, tag = amts[0]
             if tag in ['C', 'CR']:
@@ -248,8 +266,6 @@ def parse_pdf_smart(file, password=""):
             else:
                 debit = val
             bal = 0.0
-
-        # Case 2: Two or more amounts (Txn Amount + Running Balance)
         else:
             a_val, _ = amts[-2]
             b_val, _ = amts[-1]
@@ -266,9 +282,7 @@ def parse_pdf_smart(file, password=""):
                     credit, bal, matched = b_val, a_val, True
 
             if not matched:
-                # Look ahead to next row to identify which number is the true balance
-                bal = b_val
-                amt = a_val
+                bal, amt = b_val, a_val
                 if i + 1 < len(parsed_rows) and not parsed_rows[i + 1].get("is_opening"):
                     next_amts = parsed_rows[i + 1]["amounts"]
                     if len(next_amts) >= 2:
@@ -295,11 +309,42 @@ def parse_pdf_smart(file, password=""):
         })
 
     if not final_records:
-        return pd.DataFrame()
+        return pd.DataFrame(), skipped_lines
 
     df = pd.DataFrame(final_records)
     df = df.dropna(subset=['Date'])
-    return df
+    return df, skipped_lines
+
+# --- Table-Mode PDF Fallback Parser ---
+def parse_pdf_tables(file, password=""):
+    file.seek(0)
+    frames = []
+    last_headers = None
+    with pdfplumber.open(file, password=password) as pdf:
+        for page in pdf.pages:
+            for table in page.extract_tables():
+                if not table:
+                    continue
+                h_idx = None
+                for idx, row in enumerate(table):
+                    if is_header_row(row):
+                        h_idx = idx
+                        break
+                if h_idx is not None:
+                    headers = [clean_header(c) for c in table[h_idx]]
+                    last_headers = headers
+                    rows = table[h_idx + 1:]
+                elif last_headers and len(table[0]) == len(last_headers):
+                    headers = last_headers
+                    rows = table
+                else:
+                    continue
+                clean_rows = [r[:len(headers)] + [""] * max(0, len(headers) - len(r)) for r in rows if any(r)]
+                if clean_rows:
+                    frames.append(standardize_excel_df(pd.DataFrame(clean_rows, columns=headers)))
+    if frames:
+        return pd.concat(frames, ignore_index=True), []
+    return pd.DataFrame(), []
 
 # --- Excel / CSV Helpers ---
 def is_header_row(row):
@@ -384,18 +429,27 @@ st.markdown("---")
 uploaded_file = st.file_uploader("Upload Bank or Credit Card Statement (PDF, CSV, Excel)", type=["pdf", "csv", "xlsx", "xls"])
 
 pdf_password = ""
+pdf_mode = "Smart Text Mode (Recommended)"
 if uploaded_file and uploaded_file.name.lower().endswith(".pdf"):
-    pdf_password = st.text_input(
-        "🔒 PDF Password (leave blank if the PDF is not password-protected)",
-        type="password",
-        placeholder="Enter password and press Enter..."
-    )
+    opt_col1, opt_col2 = st.columns([2, 1])
+    with opt_col1:
+        pdf_password = st.text_input(
+            "🔒 PDF Password (leave blank if not locked)",
+            type="password",
+            placeholder="Enter password and press Enter..."
+        )
+    with opt_col2:
+        pdf_mode = st.selectbox("⚙️ PDF Reader Mode", ["Smart Text Mode (Recommended)", "Grid Table Mode"])
 
 if uploaded_file:
     try:
+        skipped_lines = []
         file_extension = uploaded_file.name.split('.')[-1].lower()
         if file_extension == 'pdf':
-            df = parse_pdf_smart(uploaded_file, password=pdf_password)
+            if pdf_mode == "Smart Text Mode (Recommended)":
+                df, skipped_lines = parse_pdf_smart(uploaded_file, password=pdf_password)
+            else:
+                df, skipped_lines = parse_pdf_tables(uploaded_file, password=pdf_password)
         elif file_extension == 'csv':
             raw_df = pd.read_csv(uploaded_file)
             df = standardize_excel_df(find_excel_header(raw_df))
@@ -404,7 +458,7 @@ if uploaded_file:
             df = standardize_excel_df(find_excel_header(raw_df))
 
         if df.empty:
-            st.error("Could not extract transactions. If the PDF is a scanned photo/image, please upload the Excel/CSV version from your bank portal.")
+            st.error("Could not extract transactions. Try switching 'PDF Reader Mode' above, or upload the Excel/CSV version from your bank portal.")
             st.stop()
 
         file_id = f"{uploaded_file.name}_{uploaded_file.size}"
@@ -467,7 +521,7 @@ if uploaded_file:
         col2.metric("Total Outflow (Debits)", f"₹ {total_outflow:,.2f}")
         col3.metric("Net Flow", f"₹ {net_flow:,.2f}")
 
-        # --- Charts: Inflow vs Outflow & Category Breakdown ---
+        # --- Charts ---
         chart_col1, chart_col2 = st.columns(2)
 
         with chart_col1:
@@ -508,6 +562,11 @@ if uploaded_file:
         display_df = filtered_df.copy()
         display_df['Date'] = display_df['Date'].dt.strftime('%d-%m-%Y')
         st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+        if skipped_lines:
+            with st.expander(f"🔧 Check Skipped Lines ({len(skipped_lines)} lines with a date but no detected amount)"):
+                for sl in skipped_lines:
+                    st.text(sl)
 
         st.markdown("### 📥 Download & Print")
         dl_col1, dl_col2, dl_col3 = st.columns([1, 1, 2])
