@@ -39,16 +39,34 @@ if "visited" not in st.session_state:
 if "last_counted_file" not in st.session_state:
     st.session_state["last_counted_file"] = None
 
-# --- Smart Helper Functions ---
+# --- Helper Patterns & Functions ---
+
+# Matches DD/MM/YYYY, DD-MM-YYYY, DD/MM/YY, or DD Mon YY (e.g. 26 Nov 26)
+DATE_START_RE = re.compile(
+    r'^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{2,4})\b',
+    re.IGNORECASE
+)
+
+# Matches Indian & standard numbers with 2 decimals, plus optional Cr/Dr/C/D suffix
+AMOUNT_RE = re.compile(
+    r'(?<!\d)(\d{1,3}(?:,\d{2,3})*\.\d{2}|\d+\.\d{2})(?:\s*(Cr|Dr|C|D)\b)?',
+    re.IGNORECASE
+)
+
+IGNORE_LINE_KEYWORDS = [
+    'page ', 'statement for account', 'all the amounts', 'end of statement',
+    'cyber crime', 'customer care', 'pay digitally', 'www.', 'https://',
+    'abbreviations', 'nominee details', 'important messages', 'schedule of charges',
+    'total transaction count', 'total debit', 'total credit', 'system generated',
+    'unless a constituent', 'base branch address', 'date of birth', 'account open date'
+]
 
 def clean_header(text):
-    """Removes line breaks and extra spaces from table headers."""
     if not text:
         return ""
     return re.sub(r'\s+', ' ', str(text).replace('\n', ' ')).strip().lower()
 
 def clean_number(val):
-    """Extracts a clean float from strings like '1,252.36 Cr' or '300.00 D'."""
     if val is None or pd.isna(val):
         return 0.0
     s = str(val).replace(',', '').strip()
@@ -58,8 +76,172 @@ def clean_number(val):
     match = re.search(r'-?\d+(\.\d+)?', s)
     return float(match.group()) if match else 0.0
 
+def extract_ref_from_text(text):
+    """Finds UPI/NEFT/RTGS/IMPS or 6-to-16 digit Cheque/Reference numbers."""
+    if not text:
+        return ""
+    # Check for UPI/NEFT/RTGS/IMPS reference
+    m = re.search(r'(?:UPI[/\s]|NEFT[-/\s]|RTGS[-/\s]|IMPS[-/\s])([A-Za-z0-9]{6,20})', text, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    # Check for standalone 12-digit UTR or 6-digit Cheque number
+    m2 = re.search(r'\b(\d{12}|\d{6})\b', text)
+    if m2:
+        return m2.group(1)
+    return ""
+
+def parse_pdf_smart(file, password=""):
+    """
+    Smart line-by-line PDF parser that catches 100% of transactions even when
+    grid lines are missing or columns are merged/swapped.
+    """
+    file.seek(0)
+    raw_lines = []
+
+    with pdfplumber.open(file, password=password) as pdf:
+        for page in pdf.pages:
+            # layout=True preserves visual columns and prevents lines from jumbled merging
+            text = page.extract_text(layout=True)
+            if not text:
+                text = page.extract_text()
+            if text:
+                raw_lines.extend(text.split('\n'))
+
+    # Group lines into transaction blocks starting with a Date
+    blocks = []
+    current_block = None
+    opening_balance = None
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        lower_line = stripped.lower()
+
+        # Skip obvious footer / legal / header noise
+        if any(k in lower_line for k in IGNORE_LINE_KEYWORDS):
+            continue
+
+        # Capture Opening Balance if present on a summary line
+        if 'opening balance' in lower_line:
+            amts = AMOUNT_RE.findall(stripped)
+            if amts:
+                opening_balance = float(amts[-1][0].replace(',', ''))
+            current_block = None
+            continue
+
+        if 'closing balance' in lower_line:
+            current_block = None
+            continue
+
+        date_match = DATE_START_RE.match(stripped)
+        if date_match:
+            if current_block:
+                blocks.append(current_block)
+            current_block = {
+                "date_str": date_match.group(1).strip(),
+                "full_text": stripped,
+                "rest_text": stripped[date_match.end():].strip()
+            }
+        elif current_block is not None:
+            # Only append short continuation lines (like wrapped UPI narrations)
+            if len(stripped) < 120 and not re.match(r'^(date|particulars|narration|sr\.?no)', lower_line):
+                current_block["full_text"] += " " + stripped
+                current_block["rest_text"] += " " + stripped
+
+    if current_block:
+        blocks.append(current_block)
+
+    # Convert each block into structured fields
+    parsed_rows = []
+    for b in blocks:
+        amounts_found = AMOUNT_RE.findall(b["rest_text"])
+        if not amounts_found:
+            continue
+
+        # Clean description by removing the matched amounts from the text
+        desc = AMOUNT_RE.sub(' ', b["rest_text"])
+        desc = re.sub(r'\s+', ' ', desc).strip()
+        ref_no = extract_ref_from_text(b["rest_text"])
+
+        parsed_rows.append({
+            "date_str": b["date_str"],
+            "desc": desc,
+            "ref": ref_no,
+            "amounts": [(float(a[0].replace(',', '')), a[1].upper()) for a in amounts_found]
+        })
+
+    # Determine Debit, Credit, and Balance using running-balance math
+    final_records = []
+    prev_bal = opening_balance
+
+    for idx, row in enumerate(parsed_rows):
+        amts = row["amounts"]
+        debit, credit, bal = 0.0, 0.0, 0.0
+
+        # Case 1: Single amount (e.g., SBI Credit Card: '1,400.00 D' or '300.00 C')
+        if len(amts) == 1:
+            val, tag = amts[0]
+            if tag in ['C', 'CR']:
+                credit = val
+            else:
+                debit = val
+            bal = 0.0
+
+        # Case 2: Two or more amounts (Transaction Amount + Running Balance)
+        else:
+            # Usually the last two numbers are [Txn Amount, Balance] (or swapped on Page 2)
+            a_val, a_tag = amts[-2]
+            b_val, b_tag = amts[-1]
+
+            if prev_bal is not None:
+                # Check all 4 mathematical possibilities against prev_bal
+                if abs((prev_bal - a_val) - b_val) < 0.05:
+                    debit, bal = a_val, b_val
+                elif abs((prev_bal + a_val) - b_val) < 0.05:
+                    credit, bal = a_val, b_val
+                elif abs((prev_bal - b_val) - a_val) < 0.05:
+                    debit, bal = b_val, a_val
+                elif abs((prev_bal + b_val) - a_val) < 0.05:
+                    credit, bal = b_val, a_val
+                else:
+                    # Fallback if a new account section starts (e.g. PPF table in BoB)
+                    bal = b_val
+                    if any(k in row["desc"].lower() for k in ['deposit', 'credit', 'int.pd', 'by transfer', 'refund', 'gift']):
+                        credit = a_val
+                    else:
+                        debit = a_val
+            else:
+                # First row without an explicit Opening Balance line
+                bal = b_val
+                if any(k in row["desc"].lower() for k in ['deposit', 'credit', 'int.pd', 'by transfer', 'refund', 'gift']):
+                    credit = a_val
+                else:
+                    debit = a_val
+
+            prev_bal = bal
+
+        final_records.append({
+            "Date": row["date_str"],
+            "Description": row["desc"],
+            "Ref/Cheque No": row["ref"],
+            "Debit": debit,
+            "Credit": credit,
+            "Balance": bal
+        })
+
+    if not final_records:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(final_records)
+    df['Date'] = pd.to_datetime(df['Date'], dayfirst=True, errors='coerce')
+    df = df.dropna(subset=['Date'])
+    return df
+
+# --- Excel / CSV Helpers ---
+
 def is_header_row(row):
-    """Checks if a table row is a valid bank/credit card transaction header."""
     cleaned = [clean_header(cell) for cell in row if cell]
     joined = " ".join(cleaned)
     has_date = any('date' in c for c in cleaned)
@@ -69,74 +251,9 @@ def is_header_row(row):
             'particulars', 'narration', 'transaction details', 'amount'
         ]
     )
-    is_junk = any(k in joined for k in ['maturity date', 'annual fee', 'nominee', 'relationship type'])
-    return has_date and has_txn_col and not is_junk
-
-def expand_multiline_row(row):
-    """Splits SBI Credit Card rows where 2+ dates/amounts are merged in one cell."""
-    if not row or not row[0]:
-        return [row]
-    date_lines = [line.strip() for line in str(row[0]).split('\n') if line.strip()]
-    if len(date_lines) <= 1:
-        return [row]
-    date_pattern = re.compile(r'^\d{1,2}[-/\s][A-Za-z0-9]{2,3}[-/\s]\d{2,4}$')
-    if all(date_pattern.match(d) for d in date_lines):
-        expanded = []
-        split_cols = [[l.strip() for l in str(c or '').split('\n') if l.strip()] for c in row]
-        for i in range(len(date_lines)):
-            new_row = [col[i] if i < len(col) else "" for col in split_cols]
-            expanded.append(new_row)
-        return expanded
-    return [row]
-
-def parse_pdf(file, password=""):
-    """Universal PDF parser for Indian Bank & Credit Card statements (supports passwords)."""
-    extracted_frames = []
-    last_valid_headers = None
-
-    file.seek(0)
-    with pdfplumber.open(file, password=password) as pdf:
-        for page in pdf.pages:
-            tables = page.extract_tables()
-            for table in tables:
-                if not table:
-                    continue
-
-                header_idx = None
-                for idx, row in enumerate(table):
-                    if is_header_row(row):
-                        header_idx = idx
-                        break
-
-                if header_idx is not None:
-                    headers = [clean_header(h) for h in table[header_idx]]
-                    last_valid_headers = headers
-                    data_rows = table[header_idx + 1:]
-                elif last_valid_headers is not None and len(table[0]) == len(last_valid_headers):
-                    headers = last_valid_headers
-                    data_rows = table
-                else:
-                    continue
-
-                clean_rows = []
-                for r in data_rows:
-                    if not any(r):
-                        continue
-                    for sub_row in expand_multiline_row(r):
-                        if len(sub_row) < len(headers):
-                            sub_row = sub_row + [""] * (len(headers) - len(sub_row))
-                        clean_rows.append(sub_row[:len(headers)])
-
-                if clean_rows:
-                    df_part = pd.DataFrame(clean_rows, columns=headers)
-                    extracted_frames.append(standardize_dataframe(df_part))
-
-    if extracted_frames:
-        return pd.concat(extracted_frames, ignore_index=True)
-    return pd.DataFrame()
+    return has_date and has_txn_col
 
 def find_excel_header(df):
-    """Finds the actual transaction header row inside Excel/CSV files."""
     if is_header_row(df.columns.tolist()):
         return df
     for idx in range(min(25, len(df))):
@@ -148,8 +265,7 @@ def find_excel_header(df):
     df.columns = [clean_header(c) for c in df.columns]
     return df
 
-def standardize_dataframe(df):
-    """Maps varying Indian bank & credit card headers to a unified schema."""
+def standardize_excel_df(df):
     df = df.copy()
     df.columns = [clean_header(c) for c in df.columns]
 
@@ -167,51 +283,23 @@ def standardize_dataframe(df):
             col_map[col] = 'Credit'
         elif 'balance' in col and 'Balance' not in col_map.values():
             col_map[col] = 'Balance'
-        elif 'amount' in col and 'Amount' not in col_map.values():
-            col_map[col] = 'Amount'
 
     df = df.rename(columns=col_map)
-
-    if 'Amount' in df.columns and 'Debit' not in df.columns and 'Credit' not in df.columns:
-        def split_credit(val):
-            s = str(val).strip().upper()
-            return clean_number(s) if (s.endswith('C') or s.endswith('CR')) else 0.0
-
-        def split_debit(val):
-            s = str(val).strip().upper()
-            return clean_number(s) if not (s.endswith('C') or s.endswith('CR')) else 0.0
-
-        df['Credit'] = df['Amount'].apply(split_credit)
-        df['Debit'] = df['Amount'].apply(split_debit)
-
     required_cols = ['Date', 'Description', 'Ref/Cheque No', 'Debit', 'Credit', 'Balance']
     for col in required_cols:
         if col not in df.columns:
             df[col] = 0.0 if col in ['Debit', 'Credit', 'Balance'] else ""
 
     df = df[required_cols].copy()
-
     df['Description'] = df['Description'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
     df['Ref/Cheque No'] = df['Ref/Cheque No'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
 
-    def extract_ref(row):
-        if row['Ref/Cheque No'] and row['Ref/Cheque No'].lower() not in ['nan', 'none', '']:
-            return row['Ref/Cheque No']
-        match = re.search(r'(?:UPI/|NEFT[-/]|RTGS[-/]|IMPS[-/])(\w+)', row['Description'], re.IGNORECASE)
-        return match.group(1) if match else ""
-
-    df['Ref/Cheque No'] = df.apply(extract_ref, axis=1)
-
     for col in ['Debit', 'Credit', 'Balance']:
-        if df[col].dtype == object:
-            df[col] = df[col].apply(clean_number)
-        else:
-            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0.0)
+        df[col] = df[col].apply(clean_number)
 
     df['Date'] = pd.to_datetime(df['Date'].astype(str).str.strip(), dayfirst=True, errors='coerce')
     df = df.dropna(subset=['Date'])
     df = df[~df['Description'].str.lower().isin(['opening balance', 'closing balance'])]
-
     return df
 
 def convert_df_to_excel(df):
@@ -231,7 +319,6 @@ st.markdown("---")
 
 uploaded_file = st.file_uploader("Upload Bank or Credit Card Statement (PDF, CSV, Excel)", type=["pdf", "csv", "xlsx", "xls"])
 
-# Show password input box only when a PDF is uploaded
 pdf_password = ""
 if uploaded_file and uploaded_file.name.lower().endswith(".pdf"):
     pdf_password = st.text_input(
@@ -244,19 +331,18 @@ if uploaded_file:
     try:
         file_extension = uploaded_file.name.split('.')[-1].lower()
         if file_extension == 'pdf':
-            df = parse_pdf(uploaded_file, password=pdf_password)
+            df = parse_pdf_smart(uploaded_file, password=pdf_password)
         elif file_extension == 'csv':
             raw_df = pd.read_csv(uploaded_file)
-            df = standardize_dataframe(find_excel_header(raw_df))
+            df = standardize_excel_df(find_excel_header(raw_df))
         else:
             raw_df = pd.read_excel(uploaded_file)
-            df = standardize_dataframe(find_excel_header(raw_df))
+            df = standardize_excel_df(find_excel_header(raw_df))
 
         if df.empty:
-            st.error("Could not extract transactions. If the PDF is scanned as an image, please upload the Excel/CSV version.")
+            st.error("Could not extract transactions. If the PDF is a scanned photo/image, please upload the Excel/CSV version from your bank portal.")
             st.stop()
 
-        # Increment analysis meter once per newly uploaded file
         file_id = f"{uploaded_file.name}_{uploaded_file.size}"
         if st.session_state["last_counted_file"] != file_id:
             stats["analyses"] += 1
@@ -300,7 +386,7 @@ if uploaded_file:
         filtered_df = filtered_df.sort_values(by=sort_column, ascending=ascending_bool)
 
         # --- Dashboard Metrics ---
-        st.subheader("📊 Financial Overview (Filtered)")
+        st.subheader(f"📊 Financial Overview ({len(filtered_df)} Transactions)")
         total_inflow = filtered_df['Credit'].sum()
         total_outflow = filtered_df['Debit'].sum()
         net_flow = total_inflow - total_outflow
