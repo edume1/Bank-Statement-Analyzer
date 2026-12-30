@@ -39,17 +39,55 @@ if "visited" not in st.session_state:
 if "last_counted_file" not in st.session_state:
     st.session_state["last_counted_file"] = None
 
-# --- Helper Patterns & Functions ---
+# --- Category Classification Engine ---
+CATEGORY_RULES = [
+    ("Medical & Health", [
+        "hospital", "diagnostic", "pharma", "medical", "clinic", "lab", "doctor", "health"
+    ]),
+    ("Food & Dining", [
+        "zomato", "swiggy", "hotel", "restaurant", "rerant", "thali", "misal", "cafe", "bakery", "bhoj"
+    ]),
+    ("Fuel & Travel", [
+        "petrol", "fuel", "cng", "hpcl", "bpcl", "iocl", "parking", "irctc", "uber", "ola", "toll", "fastag", "auto"
+    ]),
+    ("Insurance, Loan & EMI", [
+        "ach", "maxlife", "lic", "insurance", "loan", "recovery", "emi", "bajaj", "cred"
+    ]),
+    ("Savings & Investments", [
+        "ppf", "sip", "mutual", "zerodha", "groww", "int.pd", "interest", "rd", "fd", "dividend"
+    ]),
+    ("Bills & Utilities", [
+        "electricity", "mseb", "broadband", "jio", "airtel", "recharge", "bill", "gas", "water", "dth"
+    ]),
+    ("Cash & Cheque", [
+        "atm", "self", "cheque", "chq", "cash"
+    ]),
+    ("Shopping & Retail", [
+        "amazon", "flipkart", "mart", "enterprises", "enterpr", "digital", "store", "shop", "techno"
+    ]),
+    ("Transfers & Salary", [
+        "neft", "rtgs", "imps", "salary", "by transfer", "gift", "payment received"
+    ]),
+    ("UPI Payments", [
+        "upi", "paytm", "one97", "gpay", "phonepe", "bharatpe"
+    ]),
+]
 
-# Matches DD/MM/YYYY, DD-MM-YYYY, DD/MM/YY, or DD Mon YY (e.g. 26 Nov 26)
-DATE_START_RE = re.compile(
-    r'^(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{2,4})\b',
+def categorize_transaction(desc):
+    text = str(desc).lower()
+    for category, keywords in CATEGORY_RULES:
+        if any(k in text for k in keywords):
+            return category
+    return "Other"
+
+# --- Date & Number Parsing Helpers ---
+DATE_REGEX = re.compile(
+    r'\b(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{2,4})\b',
     re.IGNORECASE
 )
 
-# Matches Indian & standard numbers with 2 decimals, plus optional Cr/Dr/C/D suffix
 AMOUNT_RE = re.compile(
-    r'(?<!\d)(\d{1,3}(?:,\d{2,3})*\.\d{2}|\d+\.\d{2})(?:\s*(Cr|Dr|C|D)\b)?',
+    r'(?<![\d/.-])(\d{1,3}(?:,\d{2,3})*\.\d{2}|\d+\.\d{2})(?:\s*(Cr|Dr|C|D)\b)?',
     re.IGNORECASE
 )
 
@@ -58,8 +96,22 @@ IGNORE_LINE_KEYWORDS = [
     'cyber crime', 'customer care', 'pay digitally', 'www.', 'https://',
     'abbreviations', 'nominee details', 'important messages', 'schedule of charges',
     'total transaction count', 'total debit', 'total credit', 'system generated',
-    'unless a constituent', 'base branch address', 'date of birth', 'account open date'
+    'unless a constituent', 'base branch address', 'date of birth', 'account open date',
+    'statement date', 'payment due date', 'maturity date', 'credit limit', 'available credit',
+    'total amount due', 'minimum amount due', 'previous balance', 'finance charge'
 ]
+
+def parse_single_date(val):
+    """Reliably parses all Indian bank & credit card date formats."""
+    if pd.isna(val):
+        return pd.NaT
+    s = str(val).strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%d %b %Y", "%d %b %y", "%d %B %Y", "%Y-%m-%d"):
+        try:
+            return pd.to_datetime(s, format=fmt)
+        except Exception:
+            continue
+    return pd.to_datetime(s, dayfirst=True, errors="coerce")
 
 def clean_header(text):
     if not text:
@@ -77,57 +129,58 @@ def clean_number(val):
     return float(match.group()) if match else 0.0
 
 def extract_ref_from_text(text):
-    """Finds UPI/NEFT/RTGS/IMPS or 6-to-16 digit Cheque/Reference numbers."""
     if not text:
         return ""
-    # Check for UPI/NEFT/RTGS/IMPS reference
     m = re.search(r'(?:UPI[/\s]|NEFT[-/\s]|RTGS[-/\s]|IMPS[-/\s])([A-Za-z0-9]{6,20})', text, re.IGNORECASE)
     if m:
         return m.group(1)
-    # Check for standalone 12-digit UTR or 6-digit Cheque number
     m2 = re.search(r'\b(\d{12}|\d{6})\b', text)
     if m2:
         return m2.group(1)
     return ""
 
+# --- Smart PDF Parser (2-Pass Balance Verifier) ---
 def parse_pdf_smart(file, password=""):
-    """
-    Smart line-by-line PDF parser that catches 100% of transactions even when
-    grid lines are missing or columns are merged/swapped.
-    """
     file.seek(0)
     raw_lines = []
 
     with pdfplumber.open(file, password=password) as pdf:
         for page in pdf.pages:
-            # layout=True preserves visual columns and prevents lines from jumbled merging
-            text = page.extract_text(layout=True)
-            if not text:
-                text = page.extract_text()
+            text = page.extract_text(layout=True) or page.extract_text()
             if text:
                 raw_lines.extend(text.split('\n'))
 
-    # Group lines into transaction blocks starting with a Date
+    # Pass 1: Scan entire PDF for any Opening Balance (even if on the last page)
+    global_opening_balance = None
+    for line in raw_lines:
+        if 'opening balance' in line.lower():
+            amts = AMOUNT_RE.findall(line)
+            if amts:
+                global_opening_balance = float(amts[-1][0].replace(',', ''))
+                break
+
+    # Pass 2: Group lines into transaction blocks
     blocks = []
     current_block = None
-    opening_balance = None
 
     for line in raw_lines:
         stripped = line.strip()
         if not stripped:
             continue
-
         lower_line = stripped.lower()
 
-        # Skip obvious footer / legal / header noise
         if any(k in lower_line for k in IGNORE_LINE_KEYWORDS):
+            current_block = None
             continue
 
-        # Capture Opening Balance if present on a summary line
+        # Track section-level opening balance (e.g., BoB Savings vs PPF)
         if 'opening balance' in lower_line:
             amts = AMOUNT_RE.findall(stripped)
             if amts:
-                opening_balance = float(amts[-1][0].replace(',', ''))
+                blocks.append({
+                    "is_opening": True,
+                    "opening_bal": float(amts[-1][0].replace(',', ''))
+                })
             current_block = None
             continue
 
@@ -135,52 +188,59 @@ def parse_pdf_smart(file, password=""):
             current_block = None
             continue
 
-        date_match = DATE_START_RE.match(stripped)
-        if date_match:
+        # Look for a date near the start of the line (within first 15 chars)
+        date_match = DATE_REGEX.search(stripped[:20])
+        if date_match and date_match.start() <= 6:
             if current_block:
                 blocks.append(current_block)
             current_block = {
+                "is_opening": False,
                 "date_str": date_match.group(1).strip(),
-                "full_text": stripped,
                 "rest_text": stripped[date_match.end():].strip()
             }
         elif current_block is not None:
-            # Only append short continuation lines (like wrapped UPI narrations)
             if len(stripped) < 120 and not re.match(r'^(date|particulars|narration|sr\.?no)', lower_line):
-                current_block["full_text"] += " " + stripped
                 current_block["rest_text"] += " " + stripped
 
     if current_block:
         blocks.append(current_block)
 
-    # Convert each block into structured fields
+    # Extract amounts and descriptions for each block
     parsed_rows = []
     for b in blocks:
+        if b.get("is_opening"):
+            parsed_rows.append(b)
+            continue
+
         amounts_found = AMOUNT_RE.findall(b["rest_text"])
         if not amounts_found:
             continue
 
-        # Clean description by removing the matched amounts from the text
         desc = AMOUNT_RE.sub(' ', b["rest_text"])
         desc = re.sub(r'\s+', ' ', desc).strip()
         ref_no = extract_ref_from_text(b["rest_text"])
 
         parsed_rows.append({
+            "is_opening": False,
             "date_str": b["date_str"],
             "desc": desc,
             "ref": ref_no,
             "amounts": [(float(a[0].replace(',', '')), a[1].upper()) for a in amounts_found]
         })
 
-    # Determine Debit, Credit, and Balance using running-balance math
+    # Pass 3: Resolve Debit, Credit, and Balance accurately
     final_records = []
-    prev_bal = opening_balance
+    prev_bal = global_opening_balance
 
-    for idx, row in enumerate(parsed_rows):
+    for i, row in enumerate(parsed_rows):
+        if row.get("is_opening"):
+            prev_bal = row["opening_bal"]
+            continue
+
         amts = row["amounts"]
         debit, credit, bal = 0.0, 0.0, 0.0
 
-        # Case 1: Single amount (e.g., SBI Credit Card: '1,400.00 D' or '300.00 C')
+        # Case 1: Single amount (Credit Card statements with C / D)
         if len(amts) == 1:
             val, tag = amts[0]
             if tag in ['C', 'CR']:
@@ -189,42 +249,45 @@ def parse_pdf_smart(file, password=""):
                 debit = val
             bal = 0.0
 
-        # Case 2: Two or more amounts (Transaction Amount + Running Balance)
+        # Case 2: Two or more amounts (Txn Amount + Running Balance)
         else:
-            # Usually the last two numbers are [Txn Amount, Balance] (or swapped on Page 2)
-            a_val, a_tag = amts[-2]
-            b_val, b_tag = amts[-1]
+            a_val, _ = amts[-2]
+            b_val, _ = amts[-1]
+            matched = False
 
             if prev_bal is not None:
-                # Check all 4 mathematical possibilities against prev_bal
                 if abs((prev_bal - a_val) - b_val) < 0.05:
-                    debit, bal = a_val, b_val
+                    debit, bal, matched = a_val, b_val, True
                 elif abs((prev_bal + a_val) - b_val) < 0.05:
-                    credit, bal = a_val, b_val
+                    credit, bal, matched = a_val, b_val, True
                 elif abs((prev_bal - b_val) - a_val) < 0.05:
-                    debit, bal = b_val, a_val
+                    debit, bal, matched = b_val, a_val, True
                 elif abs((prev_bal + b_val) - a_val) < 0.05:
-                    credit, bal = b_val, a_val
-                else:
-                    # Fallback if a new account section starts (e.g. PPF table in BoB)
-                    bal = b_val
-                    if any(k in row["desc"].lower() for k in ['deposit', 'credit', 'int.pd', 'by transfer', 'refund', 'gift']):
-                        credit = a_val
-                    else:
-                        debit = a_val
-            else:
-                # First row without an explicit Opening Balance line
+                    credit, bal, matched = b_val, a_val, True
+
+            if not matched:
+                # Look ahead to next row to identify which number is the true balance
                 bal = b_val
-                if any(k in row["desc"].lower() for k in ['deposit', 'credit', 'int.pd', 'by transfer', 'refund', 'gift']):
-                    credit = a_val
+                amt = a_val
+                if i + 1 < len(parsed_rows) and not parsed_rows[i + 1].get("is_opening"):
+                    next_amts = parsed_rows[i + 1]["amounts"]
+                    if len(next_amts) >= 2:
+                        na, nb = next_amts[-2][0], next_amts[-1][0]
+                        if abs((a_val - na) - nb) < 0.05 or abs((a_val + na) - nb) < 0.05:
+                            bal, amt = a_val, b_val
+
+                credit_words = ['deposit', 'credit', 'int.pd', 'by transfer', 'refund', 'gift', 'salary', 'reversal']
+                if any(k in row["desc"].lower() for k in credit_words):
+                    credit = amt
                 else:
-                    debit = a_val
+                    debit = amt
 
             prev_bal = bal
 
         final_records.append({
-            "Date": row["date_str"],
+            "Date": parse_single_date(row["date_str"]),
             "Description": row["desc"],
+            "Category": categorize_transaction(row["desc"]),
             "Ref/Cheque No": row["ref"],
             "Debit": debit,
             "Credit": credit,
@@ -235,12 +298,10 @@ def parse_pdf_smart(file, password=""):
         return pd.DataFrame()
 
     df = pd.DataFrame(final_records)
-    df['Date'] = pd.to_datetime(df['Date'], dayfirst=True, errors='coerce')
     df = df.dropna(subset=['Date'])
     return df
 
 # --- Excel / CSV Helpers ---
-
 def is_header_row(row):
     cleaned = [clean_header(cell) for cell in row if cell]
     joined = " ".join(cleaned)
@@ -293,19 +354,22 @@ def standardize_excel_df(df):
     df = df[required_cols].copy()
     df['Description'] = df['Description'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
     df['Ref/Cheque No'] = df['Ref/Cheque No'].astype(str).str.replace('\n', ' ', regex=False).str.strip()
+    df['Category'] = df['Description'].apply(categorize_transaction)
 
     for col in ['Debit', 'Credit', 'Balance']:
         df[col] = df[col].apply(clean_number)
 
-    df['Date'] = pd.to_datetime(df['Date'].astype(str).str.strip(), dayfirst=True, errors='coerce')
+    df['Date'] = df['Date'].apply(parse_single_date)
     df = df.dropna(subset=['Date'])
     df = df[~df['Description'].str.lower().isin(['opening balance', 'closing balance'])]
-    return df
+    return df[['Date', 'Description', 'Category', 'Ref/Cheque No', 'Debit', 'Credit', 'Balance']]
 
 def convert_df_to_excel(df):
     output = io.BytesIO()
+    export_df = df.copy()
+    export_df['Date'] = export_df['Date'].dt.strftime('%d-%m-%Y')
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df.to_excel(writer, index=False, sheet_name='Statement Analysis')
+        export_df.to_excel(writer, index=False, sheet_name='Statement Analysis')
     return output.getvalue()
 
 # --- Main App UI ---
@@ -353,9 +417,12 @@ if uploaded_file:
         # --- Sidebar Filters & Sorting ---
         st.sidebar.header("🔍 Filter Transactions")
 
-        min_date, max_date = df['Date'].min(), df['Date'].max()
+        min_date, max_date = df['Date'].min().date(), df['Date'].max().date()
         start_date = st.sidebar.date_input("Start Date", min_date)
         end_date = st.sidebar.date_input("End Date", max_date)
+
+        all_categories = sorted(df['Category'].unique().tolist())
+        selected_categories = st.sidebar.multiselect("Filter by Category", all_categories, default=all_categories)
 
         desc_search = st.sidebar.text_input("Search Description (e.g., UPI, Hospital, PPF)")
         ref_search = st.sidebar.text_input("Search Ref/Cheque/NEFT/RTGS No.")
@@ -365,11 +432,15 @@ if uploaded_file:
         min_credit = st.sidebar.number_input("Minimum Credit (₹)", value=0.0)
 
         st.sidebar.header("↕️ Sort Data")
-        sort_column = st.sidebar.selectbox("Sort By", ['Date', 'Debit', 'Credit', 'Balance'])
+        sort_column = st.sidebar.selectbox("Sort By", ['Date', 'Debit', 'Credit', 'Balance', 'Category'])
         sort_order = st.sidebar.radio("Order", ['Ascending', 'Descending'])
 
         # --- Apply Filters ---
-        mask = (df['Date'].dt.date >= start_date) & (df['Date'].dt.date <= end_date)
+        mask = (
+            (df['Date'].dt.date >= start_date) &
+            (df['Date'].dt.date <= end_date) &
+            (df['Category'].isin(selected_categories))
+        )
 
         if desc_search:
             mask = mask & df['Description'].astype(str).str.contains(desc_search, case=False, na=False)
@@ -396,25 +467,52 @@ if uploaded_file:
         col2.metric("Total Outflow (Debits)", f"₹ {total_outflow:,.2f}")
         col3.metric("Net Flow", f"₹ {net_flow:,.2f}")
 
-        # --- Charts ---
-        if total_inflow > 0 or total_outflow > 0:
-            chart_data = pd.DataFrame({
-                "Category": ["Inflow (Credit)", "Outflow (Debit)"],
-                "Amount": [total_inflow, total_outflow]
-            })
-            fig = px.bar(chart_data, x="Category", y="Amount", color="Category",
-                         color_discrete_sequence=["#2ecc71", "#e74c3c"],
-                         title="Inflow vs Outflow")
-            st.plotly_chart(fig, use_container_width=True)
+        # --- Charts: Inflow vs Outflow & Category Breakdown ---
+        chart_col1, chart_col2 = st.columns(2)
+
+        with chart_col1:
+            if total_inflow > 0 or total_outflow > 0:
+                chart_data = pd.DataFrame({
+                    "Category": ["Inflow (Credit)", "Outflow (Debit)"],
+                    "Amount": [total_inflow, total_outflow]
+                })
+                fig_bar = px.bar(
+                    chart_data, x="Category", y="Amount", color="Category",
+                    color_discrete_sequence=["#2ecc71", "#e74c3c"],
+                    title="Inflow vs Outflow"
+                )
+                st.plotly_chart(fig_bar, use_container_width=True)
+
+        with chart_col2:
+            cat_spend = filtered_df.groupby("Category", as_index=False)["Debit"].sum()
+            cat_spend = cat_spend[cat_spend["Debit"] > 0]
+            if not cat_spend.empty:
+                fig_pie = px.pie(
+                    cat_spend, names="Category", values="Debit",
+                    title="Spending Breakdown by Category (Debits)",
+                    hole=0.35
+                )
+                st.plotly_chart(fig_pie, use_container_width=True)
+
+        # --- Category Summary Table ---
+        st.subheader("📂 Category-Wise Summary")
+        cat_summary = filtered_df.groupby("Category", as_index=False).agg(
+            Transactions=("Date", "count"),
+            Total_Debit=("Debit", "sum"),
+            Total_Credit=("Credit", "sum")
+        ).sort_values(by="Total_Debit", ascending=False)
+        st.dataframe(cat_summary, use_container_width=True, hide_index=True)
 
         # --- Data Table & Export ---
         st.subheader("📑 Transaction Details")
-        st.dataframe(filtered_df, use_container_width=True)
+        display_df = filtered_df.copy()
+        display_df['Date'] = display_df['Date'].dt.strftime('%d-%m-%Y')
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
 
         st.markdown("### 📥 Download & Print")
         dl_col1, dl_col2, dl_col3 = st.columns([1, 1, 2])
 
-        csv = filtered_df.to_csv(index=False).encode('utf-8')
+        csv = display_df.to_csv(index=False).encode('utf-8')
         dl_col1.download_button(label="⬇️ Download CSV", data=csv, file_name="statement_analysis.csv", mime="text/csv")
 
         excel_data = convert_df_to_excel(filtered_df)
